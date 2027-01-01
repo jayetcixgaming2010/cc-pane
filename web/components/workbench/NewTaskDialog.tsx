@@ -29,6 +29,8 @@ import type { CreateWorkbenchTaskRequest, TaskThread } from "@/types/workbench";
 import type { SetWorkbenchScheduleRequest } from "@/types/workbenchSchedule";
 import { emptyScheduleDraft, requestFromDraft, type ScheduleDraft } from "@/lib/workbench/scheduleRules";
 import { NewTaskScheduleSection } from "./schedule/NewTaskScheduleSection";
+import { buildAutoDispatchPrompt } from "./autoDispatchPrompt";
+import { CheckboxRow } from "@/components/ui/CheckboxRow";
 
 export interface NewTaskDraft {
   /** 父任务（新建子任务时） */
@@ -80,6 +82,8 @@ export function NewTaskDialog({ open, draft, onOpenChange, onSubmit }: NewTaskDi
   const [prompt, setPrompt] = useState("");
   const [workspaceId, setWorkspaceId] = useState("");
   const [cli, setCli] = useState(FALLBACK_CLI);
+  // 自动分工：第一句话交给所选 CLI 当 leader，由它拆分并派给其它已安装的 CLI
+  const [autoSplit, setAutoSplit] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   // 启动环境（供应商 / 账号 / 启动档）：跨次打开保留上次的选择，和启动器一样默认跟随绑定
   const [env, setEnv] = useState<NewTaskEnv>(INHERIT_ENV);
@@ -164,12 +168,19 @@ export function NewTaskDialog({ open, draft, onOpenChange, onSubmit }: NewTaskDi
   const attachedPaths = attachments.flatMap((item) => (item.path ? [item.path] : []));
   const initialPrompt = promptWithAttachments(prompt, attachedPaths, target?.runtimeKind ?? "local");
   const hasPrompt = initialPrompt !== null;
+  // 至少两个 CLI 才有分工的意义；没有 MCP 的 CLI 收不到 dispatch_task，当不了 leader
+  const canAutoSplit = hasPrompt && installedTools.length >= 2;
+  const leaderLacksMcp = autoSplit && installedTools.find((tool) => tool.id === cli)?.capabilities?.supportsMcp === false;
   const canSubmit = title.trim().length > 0 && target !== null && !submitting && (!scheduleOn || scheduleValid) && (!hasPrompt || !envIncomplete(env));
   // 远程机器读不到本机文件：路径不会发过去，直接说明而不是悄悄丢掉
   const remoteAttachments = target?.runtimeKind === "ssh" && attachedPaths.length > 0;
 
   const submit = async () => {
     if (!canSubmit || !target) return;
+    // 自动分工时把第一句话换成给 leader 的指令；生成失败（如没有可用 CLI）就退回原样发送
+    const leaderPrompt = autoSplit && initialPrompt !== null
+      ? buildAutoDispatchPrompt({ goal: initialPrompt, projectPath: target.launch.path, tools: installedTools })
+      : null;
     setSubmitting(true);
     try {
       await onSubmit({
@@ -184,7 +195,7 @@ export function NewTaskDialog({ open, draft, onOpenChange, onSubmit }: NewTaskDi
           pendingCli: cli,
           origin: "user",
         },
-        initialPrompt,
+        initialPrompt: leaderPrompt ?? initialPrompt,
         launch: hasPrompt ? applyNewTaskEnv(target.launch, env) : target.launch,
         schedule: scheduleOn ? requestFromDraft(scheduleDraft) : null,
       });
@@ -324,6 +335,21 @@ export function NewTaskDialog({ open, draft, onOpenChange, onSubmit }: NewTaskDi
               </p>
             )}
           </div>
+          {canAutoSplit && (
+            <div className="flex flex-col gap-1.5">
+              <CheckboxRow
+                checked={autoSplit}
+                onCheckedChange={setAutoSplit}
+                label={t("dialog.autoSplit")}
+                description={t("dialog.autoSplitHint")}
+              />
+              {leaderLacksMcp && (
+                <p role="status" className="text-[length:var(--text-small)] text-[var(--app-status-warning)]">
+                  {t("dialog.autoSplitNoMcp")}
+                </p>
+              )}
+            </div>
+          )}
           <NewTaskScheduleSection
             open={scheduleOn}
             onOpenChange={setScheduleOn}
